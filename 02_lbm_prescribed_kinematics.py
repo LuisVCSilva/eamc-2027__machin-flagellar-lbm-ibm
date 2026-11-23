@@ -8,19 +8,10 @@ Machin waveform + D2Q9 LBM + direct-forcing IBM
 The flagellar deformation is prescribed from the converged finite-length
 Machin boundary-value problem.
 
-This model does NOT solve fluid-structure interaction:
+This model does NOT solve FSI (models 3 and 4 will be submitted later on):
 
     Model I   -> prescribed flagellar waveform
     Model II  -> hydrodynamic response of the prescribed waveform
-
-The configuration file is supplied explicitly:
-
-    python3 02_lbm_prescribed_kinematics.py exp_1.json
-
-This script DOES NOT generate figures.
-
-It exports raw numerical data to CSV files. A separate script,
-03_figures_article.py, is responsible for generating all article figures.
 
 Outputs
 -------
@@ -32,6 +23,8 @@ results_model_II_machin_lbm/
     lbm_history.csv
     final_field.csv
     parameters.csv
+    marker_response.csv
+    cycle_slip.csv
 """
 
 
@@ -45,6 +38,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy.integrate import solve_bvp
+from scipy.sparse import csr_matrix
 
 
 # ============================================================================
@@ -391,198 +385,61 @@ def guo_force(
 # IBM VELOCITY INTERPOLATION
 # ============================================================================
 
-def interpolate_velocity(
-    ux: np.ndarray,
-    uy: np.ndarray,
-    X: np.ndarray,
-    Y: np.ndarray,
-    Nx: int,
-    Ny: int,
-    dx: float,
-) -> tuple[np.ndarray, np.ndarray]:
-
-    Nflag = len(X)
-
-    Ubx = np.zeros(Nflag)
-    Uby = np.zeros(Nflag)
-
-    for j in range(Nflag):
-
-        xj = X[j] / dx
-        yj = Y[j] / dx
-
-        ix_min = max(
-            0,
-            int(np.floor(xj)) - 2,
-        )
-
-        ix_max = min(
-            Nx - 1,
-            int(np.floor(xj)) + 2,
-        )
-
-        iy_min = max(
-            0,
-            int(np.floor(yj)) - 2,
-        )
-
-        iy_max = min(
-            Ny - 1,
-            int(np.floor(yj)) + 2,
-        )
-
-        for ix in range(
-            ix_min,
-            ix_max + 1,
-        ):
-
-            delta_x = delta_kernel(
-                np.array(
-                    [ix - xj]
-                )
-            )[0]
-
-            if delta_x == 0.0:
-                continue
-
-            for iy in range(
-                iy_min,
-                iy_max + 1,
-            ):
-
-                delta_y = delta_kernel(
-                    np.array(
-                        [iy - yj]
-                    )
-                )[0]
-
-                if delta_y == 0.0:
-                    continue
-
-                delta = (
-                    delta_x
-                    * delta_y
-                )
-
-                Ubx[j] += (
-                    ux[iy, ix]
-                    * delta
-                    * dx ** 2
-                )
-
-                Uby[j] += (
-                    uy[iy, ix]
-                    * delta
-                    * dx ** 2
-                )
-
-    return Ubx, Uby
+def marker_stencil(X, Y, Nx, Ny, dx):
+    """Peskin weights on the in-domain nodes, preserving truncated wall stencils."""
+    offsets = np.arange(-2, 3)
+    ix = np.floor(X / dx).astype(int)[:, None] + offsets
+    iy = np.floor(Y / dx).astype(int)[:, None] + offsets
+    wx = delta_kernel(ix - X[:, None] / dx) * ((ix >= 0) & (ix < Nx))
+    wy = delta_kernel(iy - Y[:, None] / dx) * ((iy >= 0) & (iy < Ny))
+    nodes = np.clip(iy, 0, Ny-1)[:, None, :] * Nx + np.clip(ix, 0, Nx-1)[:, :, None]
+    return nodes, wx[:, :, None] * wy[:, None, :]
 
 
-# ============================================================================
-# IBM FORCE SPREADING
-# ============================================================================
-
-def spread_force(
-    fx_lag: np.ndarray,
-    fy_lag: np.ndarray,
-    X: np.ndarray,
-    Y: np.ndarray,
-    Nx: int,
-    Ny: int,
-    dx: float,
-) -> tuple[np.ndarray, np.ndarray]:
-
-    Fx = np.zeros(
-        (
-            Ny,
-            Nx,
-        )
-    )
-
-    Fy = np.zeros(
-        (
-            Ny,
-            Nx,
-        )
-    )
-
-    Nflag = len(X)
-
-    for j in range(Nflag):
-
-        xj = X[j] / dx
-        yj = Y[j] / dx
-
-        ix_min = max(
-            0,
-            int(np.floor(xj)) - 2,
-        )
-
-        ix_max = min(
-            Nx - 1,
-            int(np.floor(xj)) + 2,
-        )
-
-        iy_min = max(
-            0,
-            int(np.floor(yj)) - 2,
-        )
-
-        iy_max = min(
-            Ny - 1,
-            int(np.floor(yj)) + 2,
-        )
-
-        for ix in range(
-            ix_min,
-            ix_max + 1,
-        ):
-
-            delta_x = delta_kernel(
-                np.array(
-                    [ix - xj]
-                )
-            )[0]
-
-            if delta_x == 0.0:
-                continue
-
-            for iy in range(
-                iy_min,
-                iy_max + 1,
-            ):
-
-                delta_y = delta_kernel(
-                    np.array(
-                        [iy - yj]
-                    )
-                )[0]
-
-                if delta_y == 0.0:
-                    continue
-
-                delta = (
-                    delta_x
-                    * delta_y
-                )
-
-                Fx[iy, ix] += (
-                    fx_lag[j]
-                    * delta
-                )
-
-                Fy[iy, ix] += (
-                    fy_lag[j]
-                    * delta
-                )
-
-    return Fx, Fy
+def interpolate(field, stencil, dx):
+    nodes, weights = stencil
+    return (field.ravel()[nodes] * weights).sum(axis=(1, 2)) * dx**2
 
 
-# ============================================================================
-# FLAGELLUM KINEMATICS
-# ============================================================================
+def spread(values, stencil, shape):
+    nodes, weights = stencil
+    totals = np.bincount(nodes.ravel(), weights=(values[:, None, None] * weights).ravel(),
+                         minlength=np.prod(shape))
+    return totals.reshape(shape)
+
+
+def corrected_marker_force(stencil, density, residual, spacing, dt, iterations):
+    """Return discrete nodal forces for the Guo half-step velocity constraint.
+
+    Gsell & Favier (2021), doi:10.1016/j.jcp.2021.110265:
+    use a scalar inverse for the attenuation by interpolation and spreading.
+    In lattice units, a horizontal, uniformly marked line with the four-point
+    Peskin kernel has interior row sum k ~ (3/8)/spacing for nodal spreading.
+    The factor 3/8 is the sum of squared normal kernel weights. The factor
+    2/dt below comes separately from the Guo macroscopic velocity definition.
+    Further Richardson sweeps use the actual finite-stencil operator, including
+    end effects, nonuniform density and interactions between adjacent markers.
+    """
+    nodes, weights = stencil
+    nmarkers = len(nodes)
+    marker_ids = np.broadcast_to(np.arange(nmarkers)[:, None, None], nodes.shape)
+    mask = weights != 0
+    active, local_ids = np.unique(nodes[mask], return_inverse=True)
+    J = csr_matrix((weights[mask], (marker_ids[mask], local_ids)),
+                   shape=(nmarkers, len(active)))
+    S = J.T.tocsr()
+    inv_rho = 1.0 / density.ravel()[active]
+    # A maps nodal impulse (dt/2 times force) to the marker velocity increment.
+    A = (J.multiply(inv_rho) @ S).tocsr()
+    k = (3.0 / 8.0) / spacing
+    # Cap the scalar step by the row-sum bound for stable Richardson updates.
+    gain = min(density.ravel()[active].mean() / k,
+               1.0 / np.asarray(A.sum(axis=1)).max())
+    impulse = gain * residual
+    for _ in range(1, iterations):
+        impulse += gain * (residual - A @ impulse)
+    return (2.0 / dt) * impulse
+
 
 def flagellum_state(
     t: float,
@@ -808,6 +665,15 @@ def main() -> int:
             Ny / 2.0,
         )
     )
+
+    if dx != 1.0 or dt != 1.0:
+        raise ValueError("This D2Q9 solver uses lattice units dx = dt = 1.")
+    if Nflag < 2 or Lf <= 0:
+        raise ValueError("The filament requires Nflag >= 2 and Lf > 0.")
+    marker_spacing = Lf / (Nflag - 1)
+    ibm_sweeps = M2.get("ibm", {}).get("sweeps", 16)
+    if type(ibm_sweeps) is not int or ibm_sweeps < 1:
+        raise ValueError("model_II.ibm.sweeps must be a positive integer.")
 
     # Diagnostics
     diagnostic_interval = int(
@@ -1127,6 +993,7 @@ def main() -> int:
     # Histories
     # ------------------------------------------------------------------------
 
+    profiles = []
     lbm_history = []
 
     tip_history = []
@@ -1184,10 +1051,8 @@ def main() -> int:
             axis=0,
         )
 
-        rho = np.maximum(
-            rho,
-            1.0e-14,
-        )
+        if not np.all(np.isfinite(rho)) or np.min(rho) <= 0:
+            raise FloatingPointError(f"Invalid fluid density at step {it}")
 
         ux = (
             np.sum(
@@ -1265,55 +1130,24 @@ def main() -> int:
         # Interpolate velocity to IBM markers
         # --------------------------------------------------------------------
 
-        Ubx, Uby = (
-            interpolate_velocity(
-                ux,
-                uy,
-                X,
-                Y,
-                Nx,
-                Ny,
-                dx,
-            )
-        )
+        stencil = marker_stencil(X, Y, Nx, Ny, dx)
+        Ubx = interpolate(ux, stencil, dx)
+        Uby = interpolate(uy, stencil, dx)
 
-        # --------------------------------------------------------------------
         # Direct forcing
         # --------------------------------------------------------------------
 
-        Fx_lag = (
-            rho0
-            * (
-                vx_b
-                - Ubx
-            )
-            / dt
-        )
-
-        Fy_lag = (
-            rho0
-            * (
-                vy_b
-                - Uby
-            )
-            / dt
-        )
+        residual = np.column_stack((vx_b - Ubx, vy_b - Uby))
+        forces = corrected_marker_force(stencil, rho, residual, marker_spacing, dt, ibm_sweeps)
+        Fx_lag, Fy_lag = forces.T
 
         # --------------------------------------------------------------------
         # Spread force
         # --------------------------------------------------------------------
 
-        Fx, Fy = spread_force(
-            Fx_lag,
-            Fy_lag,
-            X,
-            Y,
-            Nx,
-            Ny,
-            dx,
-        )
+        Fx = spread(Fx_lag, stencil, rho.shape)
+        Fy = spread(Fy_lag, stencil, rho.shape)
 
-        # --------------------------------------------------------------------
         # Force-corrected velocity
         # --------------------------------------------------------------------
 
@@ -1332,6 +1166,17 @@ def main() -> int:
         )
 
         # --------------------------------------------------------------------
+        # Co-temporal residual at the current markers and Guo half-force velocity.
+        fluid_x = interpolate(ux_d, stencil, dx)
+        fluid_y = interpolate(uy_d, stencil, dx)
+        if it % diagnostic_interval == 0 or it == Nt - 1:
+            profiles.append(np.column_stack((
+                np.full(Nflag, it), np.arange(Nflag), chi_flag / Lambda,
+                vx_b, vy_b, fluid_x, fluid_y, Fx_lag, Fy_lag)))
+        if it % snapshot_interval == 0 or it == Nt - 1:
+            np.savez_compressed(snapshot_dir / f"flow_{it:06d}.npz",
+                                time=time, X=X, Y=Y, ux=ux_d, uy=uy_d, dx=dx)
+
         # Collision
         # --------------------------------------------------------------------
 
@@ -1424,7 +1269,7 @@ def main() -> int:
 
         need_diagnostic = (
             it % diagnostic_interval == 0
-            or it == Nt - 1
+            or it == Nt - 1 or it % snapshot_interval == 0
         )
 
         if need_diagnostic:
@@ -1795,6 +1640,21 @@ def main() -> int:
     )
 
     # ------------------------------------------------------------------------
+    response = pd.DataFrame(np.vstack(profiles), columns=[
+        "step", "marker", "s_over_L", "target_x", "target_y", "fluid_x", "fluid_y",
+        "force_x", "force_y"])
+    response.to_csv(results_dir / "marker_response.csv", index=False)
+    regular = response.loc[response.step % diagnostic_interval == 0]
+    cycle_rows = []
+    for cycle, sample in regular.groupby(np.floor(regular.step * dt / period).astype(int) + 1):
+        target = sample[["target_x", "target_y"]].to_numpy()
+        fluid = sample[["fluid_x", "fluid_y"]].to_numpy()
+        target_norm = np.linalg.norm(target)
+        slip = 100 * np.linalg.norm(fluid - target) / target_norm if target_norm else np.nan
+        cycle_rows.append([cycle, sample.step.nunique(), slip])
+    write_csv(results_dir / "cycle_slip.csv",
+              ["cycle", "sampled_steps", "global_slip_pct"], cycle_rows)
+
     # Tip history CSV
     # ------------------------------------------------------------------------
 
@@ -1885,6 +1745,7 @@ def main() -> int:
         ["Machin_R_A", R_A],
         ["Machin_attenuation_percent", attenuation],
 
+        ["ibm_sweeps", ibm_sweeps],
         ["simulated_periods", Nt * dt / period],
     ]
 
